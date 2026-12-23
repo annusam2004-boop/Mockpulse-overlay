@@ -365,6 +365,63 @@ class OverlayService : Service() {
         // Trigger save if > 12% of the screen changed (new question / section switch)
         return diffPixels > 30
     }
+        // Stores live AI-solved question objects returned silently during the mock
+    private val observedQuestions = org.json.JSONArray()
+
+    /**
+     * Silently sends a captured frame to the Live AI Observer worker in the background.
+     */
+    private fun sendFrameToAiObserver(
+        qNum: Int,
+        imageBase64: String,
+        timeSpentSec: Int,
+        exam: String = "XAT"
+    ) {
+        AiObserverClient.observeQuestionAsync(
+            qNum = qNum,
+            exam = exam,
+            imageBase64 = imageBase64,
+            timeSpentSec = timeSpentSec
+        ) { solvedQuestion ->
+            if (solvedQuestion != null) {
+                synchronized(observedQuestions) {
+                    observedQuestions.put(solvedQuestion)
+                }
+            }
+        }
+    }
+
+    /**
+     * Called when the student taps STOP to finalize the accurate score, weak topics, and AI verdict.
+     */
+    private fun finalizeWithAiObserver(onReadyJson: (String) -> Unit) {
+        val totalMs = if (running)
+            accumulatedTotalMs + (SystemClock.elapsedRealtime() - sessionStartElapsed)
+        else
+            accumulatedTotalMs
+
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+        val finalName = "Android AI Observed Mock ($today)"
+
+        if (observedQuestions.length() == 0) {
+            onReadyJson(buildSessionJson())
+            return
+        }
+
+        AiObserverClient.finalizeMockAsync(
+            name = finalName,
+            exam = "XAT",
+            questions = observedQuestions,
+            totalDurationSec = totalMs / 1000.0
+        ) { finalMock ->
+            if (finalMock != null) {
+                onReadyJson(finalMock.toString(2))
+            } else {
+                onReadyJson(buildSessionJson())
+            }
+        }
+    }
+    
     private fun buildSessionJson(): String {
         val totalMs = if (running)
             accumulatedTotalMs + (SystemClock.elapsedRealtime() - sessionStartElapsed)
