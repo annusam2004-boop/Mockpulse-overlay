@@ -210,8 +210,15 @@ class OverlayService : Service() {
                 handler.removeCallbacks(tickRunnable)
                 handler.removeCallbacks(captureRunnable)
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("MockPulse JSON", buildSessionJson()))
-                Toast.makeText(this@OverlayService, "Copied $autoCapturedCount auto-captured frames!", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@OverlayService, "Finalizing AI report...", Toast.LENGTH_SHORT).show()
+                finalizeWithAiObserver { finalJson ->
+                    handler.post {
+                        clipboard.setPrimaryClip(ClipData.newPlainText("MockPulse JSON", finalJson))
+                        Toast.makeText(this@OverlayService, "Copied AI-analyzed mock report!", Toast.LENGTH_LONG).show()
+                    }
+                }
+                
+                
             }
         }
 
