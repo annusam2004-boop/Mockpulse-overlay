@@ -1,5 +1,6 @@
 package com.mockpulse.overlay
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,13 +10,20 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -26,6 +34,8 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.abs
 
 class OverlayService : Service() {
@@ -34,45 +44,70 @@ class OverlayService : Service() {
     private lateinit var bubbleView: TextView
     private lateinit var panelView: LinearLayout
     private lateinit var timerText: TextView
-    private lateinit var questionText: TextView
-    private lateinit var examBtn: Button
-    private lateinit var sectionBtn: Button
+    private lateinit var statusText: TextView
     private lateinit var toggleBtn: Button
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
 
-    // Monotonic hardware clock (zero drift, unaffected by system clock changes)
+    // Monotonic hardware clock (zero drift)
     private var accumulatedTotalMs = 0L
     private var sessionStartElapsed = 0L
-    private var questionStartElapsed = 0L
-    private var accumulatedQuestionMs = 0L
+    private var lastChangeElapsed = 0L
 
-    private var examMode = "XAT"
-    private val sections = arrayOf("QADI", "DM", "VARC", "LRDI")
-    private var sectionIndex = 0
-    private var currentQuestion = 1
-
-    private val questionLogs = JSONArray()
+    private var lastSamplePixels: IntArray? = null
+    private var autoCapturedCount = 0
+    private val capturedLogs = JSONArray()
+    private lateinit var sessionDir: File
 
     private val tickRunnable = object : Runnable {
         override fun run() {
             if (running) {
                 val now = SystemClock.elapsedRealtime()
                 val totalSec = (accumulatedTotalMs + (now - sessionStartElapsed)) / 1000L
-                val qSec = (accumulatedQuestionMs + (now - questionStartElapsed)) / 1000L
                 timerText.text = formatTime(totalSec)
-                questionText.text = "Q$currentQuestion • ${sections[sectionIndex]} • ${formatTime(qSec)}"
-                handler.postDelayed(this, 250L)
+                statusText.text = "Auto-grasped: $autoCapturedCount screens"
+                handler.postDelayed(this, 500L)
+            }
+        }
+    }
+
+    private val captureRunnable = object : Runnable {
+        override fun run() {
+            if (running) {
+                inspectCurrentScreen()
+                handler.postDelayed(this, 1500L)
             }
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundNotification()
+        val resultCode = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra("RESULT_DATA", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra("RESULT_DATA")
+        }
+
+        if (resultCode == Activity.RESULT_OK && resultData != null && mediaProjection == null) {
+            val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = mpManager.getMediaProjection(resultCode, resultData)
+            setupVirtualDisplay()
+        }
+        return START_NOT_STICKY
+    }
+
     override fun onCreate() {
         super.onCreate()
-        startForegroundNotification()
+        sessionDir = File(cacheDir, "mockpulse_session_${System.currentTimeMillis()}").apply { mkdirs() }
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
         val params = WindowManager.LayoutParams(
@@ -92,7 +127,6 @@ class OverlayService : Service() {
 
         rootView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // Collapsed floating bubble
         bubbleView = TextView(this).apply {
             text = "⚡"
             textSize = 24f
@@ -106,7 +140,6 @@ class OverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(size, size)
         }
 
-        // Expanded panel
         panelView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -119,7 +152,7 @@ class OverlayService : Service() {
         }
 
         val header = TextView(this).apply {
-            text = "⚡ MockPulse Live"
+            text = "⚡ MockPulse Auto"
             textSize = 14f
             setTextColor(0xFFE2E8F0.toInt())
         }
@@ -131,37 +164,15 @@ class OverlayService : Service() {
             setPadding(0, 6, 0, 2)
         }
 
-        questionText = TextView(this).apply {
-            text = "Q1 • QADI • 00:00"
-            textSize = 13f
+        statusText = TextView(this).apply {
+            text = "Ready (Zero-tap mode)"
+            textSize = 12f
             setTextColor(0xFF94A3B8.toInt())
             setPadding(0, 0, 0, 12)
         }
 
-        examBtn = Button(this).apply {
-            text = "Exam: $examMode"
-            setBackgroundColor(0xFF312E81.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            setOnClickListener {
-                examMode = if (examMode == "XAT") "CAT" else "XAT"
-                text = "Exam: $examMode"
-            }
-        }
-
-        sectionBtn = Button(this).apply {
-            text = "Section: ${sections[sectionIndex]}"
-            setBackgroundColor(0xFF1E293B.toInt())
-            setTextColor(0xFFC7D2FE.toInt())
-            setOnClickListener {
-                if (running) recordCurrentQuestionLap("section_switch")
-                sectionIndex = (sectionIndex + 1) % sections.size
-                text = "Section: ${sections[sectionIndex]}"
-                questionText.text = "Q$currentQuestion • ${sections[sectionIndex]} • 00:00"
-            }
-        }
-
         toggleBtn = Button(this).apply {
-            text = "Start Mock"
+            text = "Start Auto-Capture"
             setBackgroundColor(0xFF10B981.toInt())
             setTextColor(0xFFFFFFFF.toInt())
             setOnClickListener {
@@ -169,48 +180,38 @@ class OverlayService : Service() {
                 if (!running) {
                     running = true
                     sessionStartElapsed = now
-                    questionStartElapsed = now
-                    text = "Pause Mock"
+                    lastChangeElapsed = now
+                    text = "Pause"
                     setBackgroundColor(0xFFEF4444.toInt())
                     setBubbleColor(0xFF10B981.toInt())
                     handler.post(tickRunnable)
+                    handler.post(captureRunnable)
+                    // Auto-minimize so the mock screen is completely clear
+                    panelView.visibility = View.GONE
+                    bubbleView.visibility = View.VISIBLE
                 } else {
                     running = false
                     accumulatedTotalMs += (now - sessionStartElapsed)
-                    accumulatedQuestionMs += (now - questionStartElapsed)
-                    text = "Resume Mock"
+                    text = "Resume"
                     setBackgroundColor(0xFF10B981.toInt())
                     setBubbleColor(0xFF7C3AED.toInt())
                     handler.removeCallbacks(tickRunnable)
-                }
-            }
-        }
-
-        val nextQBtn = Button(this).apply {
-            text = "Next Question (Log Lap)"
-            setBackgroundColor(0xFF4F46E5.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            setOnClickListener {
-                if (running) {
-                    recordCurrentQuestionLap("next_question")
-                    currentQuestion++
-                    Toast.makeText(this@OverlayService, "Logged Q${currentQuestion - 1}", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@OverlayService, "Start timer first", Toast.LENGTH_SHORT).show()
+                    handler.removeCallbacks(captureRunnable)
                 }
             }
         }
 
         val copyJsonBtn = Button(this).apply {
-            text = "Copy Exact Session JSON"
+            text = "Stop & Copy Session JSON"
             setBackgroundColor(0xFF0D9488.toInt())
             setTextColor(0xFFFFFFFF.toInt())
             setOnClickListener {
-                if (running) recordCurrentQuestionLap("export_snapshot")
-                val payload = buildSessionJson()
+                running = false
+                handler.removeCallbacks(tickRunnable)
+                handler.removeCallbacks(captureRunnable)
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("MockPulse JSON", payload))
-                Toast.makeText(this@OverlayService, "Copied ${questionLogs.length()} entries!", Toast.LENGTH_SHORT).show()
+                clipboard.setPrimaryClip(ClipData.newPlainText("MockPulse JSON", buildSessionJson()))
+                Toast.makeText(this@OverlayService, "Copied $autoCapturedCount auto-captured frames!", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -229,11 +230,8 @@ class OverlayService : Service() {
 
         panelView.addView(header)
         panelView.addView(timerText)
-        panelView.addView(questionText)
-        panelView.addView(examBtn)
-        panelView.addView(sectionBtn)
+        panelView.addView(statusText)
         panelView.addView(toggleBtn)
-        panelView.addView(nextQBtn)
         panelView.addView(copyJsonBtn)
         panelView.addView(minBtn)
         panelView.addView(closeBtn)
@@ -280,18 +278,86 @@ class OverlayService : Service() {
         windowManager.addView(rootView, params)
     }
 
-    private fun recordCurrentQuestionLap(reason: String) {
-        val now = SystemClock.elapsedRealtime()
-        val elapsedMs = accumulatedQuestionMs + (now - questionStartElapsed)
-        val entry = JSONObject().apply {
-            put("question_number", currentQuestion)
-            put("section", sections[sectionIndex])
-            put("time_spent_seconds", elapsedMs / 1000.0)
-            put("event", reason)
+    private fun setupVirtualDisplay() {
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        // Downscale width/height by 2 for ultra-fast, low-memory capture
+        val width = (metrics.widthPixels / 2).coerceAtLeast(360)
+        val height = (metrics.heightPixels / 2).coerceAtLeast(640)
+
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "MockPulseAutoCapture",
+            width,
+            height,
+            metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            handler
+        )
+    }
+
+    private fun inspectCurrentScreen() {
+        val image = imageReader?.acquireLatestImage() ?: return
+        try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * image.width
+            val bitmap = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride,
+                image.height,
+                Bitmap.Config.ARGB_8888
+            )
+            bitmap.copyPixelsFromBuffer(buffer)
+
+            // Sample a tiny 16x16 grid to detect whether the question changed
+            val tiny = Bitmap.createScaledBitmap(bitmap, 16, 16, false)
+            val currentPixels = IntArray(256)
+            tiny.getPixels(currentPixels, 0, 16, 0, 0, 16, 16)
+            tiny.recycle()
+
+            if (isScreenSignificantlyDifferent(lastSamplePixels, currentPixels)) {
+                val now = SystemClock.elapsedRealtime()
+                val durationMs = now - lastChangeElapsed
+                lastChangeElapsed = now
+                lastSamplePixels = currentPixels
+                autoCapturedCount++
+
+                val outFile = File(sessionDir, "q_${autoCapturedCount}.jpg")
+                FileOutputStream(outFile).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 70, fos)
+                }
+
+                capturedLogs.put(JSONObject().apply {
+                    put("frame_index", autoCapturedCount)
+                    put("file_path", outFile.absolutePath)
+                    put("time_on_previous_seconds", durationMs / 1000.0)
+                    put("timestamp_ms", now - sessionStartElapsed)
+                })
+            }
+            bitmap.recycle()
+        } finally {
+            image.close()
         }
-        questionLogs.put(entry)
-        accumulatedQuestionMs = 0L
-        questionStartElapsed = now
+    }
+
+    private fun isScreenSignificantlyDifferent(prev: IntArray?, curr: IntArray): Boolean {
+        if (prev == null) return true
+        var diffPixels = 0
+        for (i in curr.indices) {
+            val p = prev[i]
+            val c = curr[i]
+            val dr = abs(((p shr 16) and 0xFF) - ((c shr 16) and 0xFF))
+            val dg = abs(((p shr 8) and 0xFF) - ((c shr 8) and 0xFF))
+            val db = abs((p and 0xFF) - (c and 0xFF))
+            if (dr + dg + db > 45) diffPixels++
+        }
+        // Trigger save if > 12% of the screen changed (new question / section switch)
+        return diffPixels > 30
     }
 
     private fun buildSessionJson(): String {
@@ -301,10 +367,10 @@ class OverlayService : Service() {
             accumulatedTotalMs
 
         return JSONObject().apply {
-            put("source", "mockpulse-android-overlay")
-            put("exam_mode", examMode)
+            put("source", "mockpulse-android-auto")
             put("total_duration_seconds", totalMs / 1000.0)
-            put("questions", questionLogs)
+            put("auto_captured_frames", autoCapturedCount)
+            put("frames", capturedLogs)
         }.toString(2)
     }
 
@@ -323,7 +389,7 @@ class OverlayService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId,
-                "MockPulse Overlay",
+                "MockPulse Auto-Tracker",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -334,13 +400,13 @@ class OverlayService : Service() {
             Notification.Builder(this)
 
         val notification = builder
-            .setContentTitle("MockPulse Overlay Active")
-            .setContentText("Zero-drift mock tracker is running.")
+            .setContentTitle("MockPulse Auto-Capture Active")
+            .setContentText("Silently tracking question changes in the background.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
             startForeground(1, notification)
         }
@@ -350,7 +416,10 @@ class OverlayService : Service() {
         super.onDestroy()
         running = false
         handler.removeCallbacks(tickRunnable)
+        handler.removeCallbacks(captureRunnable)
+        virtualDisplay?.release()
+        imageReader?.close()
+        mediaProjection?.stop()
         if (::rootView.isInitialized) windowManager.removeView(rootView)
     }
 }
-
