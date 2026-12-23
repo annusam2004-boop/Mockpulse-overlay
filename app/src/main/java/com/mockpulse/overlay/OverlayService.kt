@@ -338,6 +338,16 @@ class OverlayService : Service() {
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 70, fos)
                 }
 
+val baos = java.io.ByteArrayOutputStream()
+bitmap.compress(Bitmap.CompressFormat.JPEG, 70, baos)
+val base64Image = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
+
+sendFrameToAiObserver(
+    qNum = autoCapturedCount,
+    imageBase64 = base64Image,
+    timeSpentSec = (durationMs / 1000L).toInt()
+)
+    
                 capturedLogs.put(JSONObject().apply {
                     put("frame_index", autoCapturedCount)
                     put("file_path", outFile.absolutePath)
