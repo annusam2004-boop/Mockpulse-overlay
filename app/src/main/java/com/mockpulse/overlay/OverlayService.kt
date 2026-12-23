@@ -365,20 +365,26 @@ class OverlayService : Service() {
         // Trigger save if > 12% of the screen changed (new question / section switch)
         return diffPixels > 30
     }
-
     private fun buildSessionJson(): String {
         val totalMs = if (running)
             accumulatedTotalMs + (SystemClock.elapsedRealtime() - sessionStartElapsed)
         else
             accumulatedTotalMs
 
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+
         return JSONObject().apply {
             put("source", "mockpulse-android-auto")
+            put("name", "Android Auto Mock ($today)")
+            put("score", 0)
+            put("maxScore", autoCapturedCount.coerceAtLeast(100))
+            put("date", today)
             put("total_duration_seconds", totalMs / 1000.0)
             put("auto_captured_frames", autoCapturedCount)
             put("frames", capturedLogs)
         }.toString(2)
     }
+
 
     private fun setBubbleColor(color: Int) {
         (bubbleView.background as? GradientDrawable)?.setColor(color)
