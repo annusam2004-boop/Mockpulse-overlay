@@ -278,7 +278,13 @@ class OverlayService : Service() {
         windowManager.addView(rootView, params)
     }
 
+   
     private fun setupVirtualDisplay() {
+        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                handler.post { stopSelf() }
+            }
+        }, handler)
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
